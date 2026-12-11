@@ -16,7 +16,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
+import com.hereliesaz.aznavrail.updates.AzUpdateChecker
+import com.hereliesaz.aznavrail.updates.AzGitHubFeed
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
@@ -26,8 +27,6 @@ import java.time.Instant
 import java.util.Locale
 
 object GitHubUpdater {
-    private const val RELEASES_API_URL =
-        "https://api.github.com/repos/HereLiesAz/LeFauxPass/releases?per_page=20"
     private const val USER_AGENT = "LeFauxPass-Android-Updater"
     private const val API_VERSION = "2022-11-28"
     private const val PREFS_NAME = "github_release_updater"
@@ -68,7 +67,7 @@ object GitHubUpdater {
             try {
                 val currentVersionCode = installedVersionCode(appContext)
                 val candidate = withContext(Dispatchers.IO) {
-                    findUpdateCandidate(currentVersionCode)
+                    findUpdateCandidate(appContext, currentVersionCode)
                 }
 
                 if (candidate == null) {
@@ -171,50 +170,25 @@ object GitHubUpdater {
             .apply()
     }
 
-    private fun findUpdateCandidate(currentVersionCode: Long): ReleaseAsset? {
-        val releases = JSONArray(httpGetText(RELEASES_API_URL))
-        val candidates = mutableListOf<ReleaseAsset>()
-
-        for (releaseIndex in 0 until releases.length()) {
-            val release = releases.getJSONObject(releaseIndex)
-            if (release.optBoolean("draft", false)) {
-                continue
-            }
-
-            val assets = release.optJSONArray("assets") ?: continue
-            for (assetIndex in 0 until assets.length()) {
-                val asset = assets.getJSONObject(assetIndex)
-                val name = asset.optString("name")
-                val downloadUrl = asset.optString("browser_download_url")
-
-                if (!name.endsWith(".apk", ignoreCase = true) || downloadUrl.isBlank()) {
-                    continue
-                }
-
-                val buildHint = parseBuildNumber(name)
-                if (buildHint != null && buildHint <= currentVersionCode) {
-                    continue
-                }
-
-                val timestamp = asset.optString("updated_at")
-                    .ifBlank { asset.optString("created_at") }
-                val createdAt = runCatching { Instant.parse(timestamp) }
-                    .getOrDefault(Instant.EPOCH)
-
-                candidates += ReleaseAsset(
-                    name = name,
-                    downloadUrl = downloadUrl,
-                    digest = asset.optString("digest").takeIf { it.isNotBlank() },
-                    createdAt = createdAt,
-                    buildNumberHint = buildHint
-                )
-            }
-        }
-
-        return candidates.maxWithOrNull(
-            compareBy<ReleaseAsset> { it.buildNumberHint ?: Long.MIN_VALUE }
-                .thenBy { it.createdAt }
+    /** Retain the existing monotonic versionCode selection using shared, channel-checked assets. */
+    private fun findUpdateCandidate(context: Context, currentVersionCode: Long): ReleaseAsset? {
+        val feed = AzUpdateChecker.readGitHubReleases(
+            context, "HereLiesAz/LeFauxPass", includePrereleases = true,
         )
+        val releases = when (feed) {
+            is AzGitHubFeed.Loaded -> feed.releases
+            is AzGitHubFeed.Failed -> error(feed.reason)
+            AzGitHubFeed.Skipped -> error("Updates are unavailable for this installation channel.")
+        }
+        return releases.flatMap { it.assets }.mapNotNull { asset ->
+            val buildHint = parseBuildNumber(asset.name)
+            if (buildHint != null && buildHint <= currentVersionCode) return@mapNotNull null
+            ReleaseAsset(
+                asset.name, asset.downloadUrl, asset.digest,
+                runCatching { Instant.parse(asset.createdAt) }.getOrDefault(Instant.EPOCH),
+                buildHint,
+            )
+        }.maxWithOrNull(compareBy<ReleaseAsset> { it.buildNumberHint ?: Long.MIN_VALUE }.thenBy { it.createdAt })
     }
 
     private fun parseBuildNumber(fileName: String): Long? {
@@ -224,20 +198,6 @@ object GitHubUpdater {
         ).matchEntire(fileName)
 
         return match?.groupValues?.getOrNull(4)?.toLongOrNull()
-    }
-
-    private fun httpGetText(urlString: String): String {
-        val connection = openConnection(urlString)
-        return try {
-            val code = connection.responseCode
-            if (code !in 200..299) {
-                val message = connection.errorStream?.bufferedReader()?.use { it.readText() }
-                throw IllegalStateException("GitHub returned HTTP $code${message?.let { ": $it" } ?: ""}")
-            }
-            connection.inputStream.bufferedReader().use { it.readText() }
-        } finally {
-            connection.disconnect()
-        }
     }
 
     private fun downloadUpdate(context: Context, asset: ReleaseAsset): File {

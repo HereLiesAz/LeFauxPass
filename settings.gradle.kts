@@ -19,6 +19,10 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        exclusiveContent {
+            forRepository { maven { url = uri("https://raw.githubusercontent.com/HereLiesAz/AzNavRail/update-maven/") } }
+            filter { includeModule("com.github.HereLiesAz.AzNavRail", "aznavrail-updates-compat") }
+        }
         // Toolchains for the Kotlin/Wasm PWA build (see root build.gradle.kts).
         ivy("https://nodejs.org/dist") {
             name = "Node.js"
